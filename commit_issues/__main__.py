@@ -10,12 +10,13 @@ from contextlib import closing
 from .debate import MODELS
 from .github import AppError, GATEWAY, GitHub
 from .groq import DEFAULT_GROQ_MODEL, GROQ_MODELS
+from .slack import SlackScope, serve
 from .storage import Store
 from .workflow import export_html, prepare, publish
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(prog="python -m commit_issues", description="Five emotions. One PR timeline.")
+    parser = argparse.ArgumentParser(prog="python -m commit_issues", description="Five emotions. One Slack thread per PR.")
     parser.add_argument("--db", default=os.environ.get("COMMIT_ISSUES_DB", ".commit-issues/state.sqlite3"))
     commands = parser.add_subparsers(dest="command", required=True)
     preview = commands.add_parser("preview", help="Create a private draft")
@@ -31,6 +32,14 @@ def build_parser():
     show.add_argument("--html")
     live = commands.add_parser("publish", help="Post one exact approved draft via the Sprites Connector")
     live.add_argument("--approve-comments", metavar="DRAFT_FINGERPRINT", required=True)
+    live.add_argument("--enable-github-comments", action="store_true", help="Enable the optional GitHub comment surface")
+    slack = commands.add_parser("slack", help="Receive signed Slack events and optionally start an approved public PR thread")
+    slack.add_argument("--pr", type=int, help="Start or continue the designated public PR. Omit for URL verification only.")
+    slack.add_argument("--model", choices=("mock", *GROQ_MODELS), default="mock")
+    slack.add_argument("--approve-paid-model", action="store_true", help="Authorize provider calls up to the database budget")
+    slack.add_argument("--approve-slack-posting", action="store_true", help="Authorize posting in the designated Slack thread")
+    slack.add_argument("--bind", choices=("127.0.0.1", "0.0.0.0"), default="127.0.0.1")
+    slack.add_argument("--port", type=int, default=8080)
     return parser
 
 
@@ -87,6 +96,16 @@ def main(argv=None):
             stream.reconfigure(errors="backslashreplace")
     try:
         with closing(Store(args.db)) as store:
+            if args.command == "slack":
+                if args.pr is not None and not args.approve_slack_posting:
+                    raise AppError("Select --approve-slack-posting before starting or continuing a live Slack thread.")
+                github = connector() if args.pr is not None else None
+                key = model_key(args) if github is not None else None
+                serve(args.db, SlackScope.from_env(os.environ), os.environ.get("SLACK_SIGNING_SECRET", ""),
+                      args.bind, args.port, github=github, number=args.pr,
+                      gateway=os.environ.get("COMMIT_ISSUES_SLACK_GATEWAY", ""), model=args.model,
+                      key=key, memories=store.memories)
+                return 0
             if args.command == "preview":
                 args.model = resolve_model(args.model)
                 key = model_key(args)
@@ -103,6 +122,8 @@ def main(argv=None):
                 return 0
             if plan["source"] != "connector":
                 raise AppError("Fixture drafts cannot be posted to GitHub.")
+            if not args.enable_github_comments:
+                raise AppError("GitHub comments are disabled by default. Use --enable-github-comments for the optional surface.")
             receipts = publish(store, digest, plan, connector())
             for turn, comment_id in sorted(receipts.items()):
                 print(f"Turn {turn} · https://github.com/{plan['repo']}/pull/{plan['number']}#issuecomment-{comment_id}")

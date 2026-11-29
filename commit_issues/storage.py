@@ -20,6 +20,16 @@ def fingerprint(value):
     return hashlib.sha256(encode(value).encode()).hexdigest()
 
 
+def reserve_calls(db, key, count):
+    """Reserve provider attempts inside the caller's write transaction."""
+    if db.execute("SELECT 1 FROM model_reservations WHERE request = ?", (key,)).fetchone():
+        raise AppError("This model already has a reservation for this revision. Use its draft or the mock.")
+    used, = db.execute("SELECT COALESCE(SUM(calls), 0) FROM model_reservations").fetchone()
+    if used + count > MAX_MODEL_CALLS:
+        raise AppError("The database's lifetime model call budget is exhausted.")
+    db.execute("INSERT INTO model_reservations VALUES (?, ?)", (key, count))
+
+
 class Store:
     def __init__(self, filename):
         filename = Path(filename)
@@ -77,12 +87,7 @@ class Store:
     def reserve_model(self, target, model):
         key = fingerprint([target["repo"], target["number"], target["head"], target["base"], model])
         with self.transaction():
-            if self.db.execute("SELECT 1 FROM model_reservations WHERE request = ?", (key,)).fetchone():
-                raise AppError("This model already has a reservation for this revision. Use its draft or the mock.")
-            used, = self.db.execute("SELECT COALESCE(SUM(calls), 0) FROM model_reservations").fetchone()
-            if used + len(ORDER) > MAX_MODEL_CALLS:
-                raise AppError("The database's lifetime model call budget is exhausted.")
-            self.db.execute("INSERT INTO model_reservations VALUES (?, ?)", (key, len(ORDER)))
+            reserve_calls(self.db, key, len(ORDER))
 
     def bind_publication(self, plan, digest):
         target = (plan["repo"], plan["number"])

@@ -10,7 +10,7 @@ from commit_issues.debate import (
     FIXTURE_FILES, FIXTURE_TARGET, MAX_INPUT_BYTES, MAX_OUTPUT_TOKENS, ORDER,
     make_turns, model_line, observe, safe_line,
 )
-from commit_issues.github import AppError, GATEWAY, GitHub
+from commit_issues.github import AppError, CUSTOM_GATEWAY, GATEWAY, GATEWAY_DISCOVERY, GitHub
 from commit_issues.storage import Store
 from commit_issues.workflow import MARKER, export_html, prepare, publish
 
@@ -167,6 +167,37 @@ class CommitIssuesTests(unittest.TestCase):
             with self.assertRaises(AppError):
                 GitHub(repo, gateway)
         self.assertEqual(self.fake.posts, [])
+
+    def test_custom_github_connector_checks_origin_and_only_reads_pr(self):
+        gateway = CUSTOM_GATEWAY + "/conn_github"
+        origin = "https://api.github.com"
+
+        def send(method, url, **kwargs):
+            if url == GATEWAY_DISCOVERY:
+                self.assertEqual(method, "GET")
+                self.assertEqual(kwargs["headers"]["Accept"], "application/json")
+                return {"connections": [{"provider": "custom_api", "gateway_base_url": gateway,
+                                         "base_api_url": origin}]}
+            return self.fake.send(method, url, **kwargs)
+
+        for side in ("base", "head"):
+            self.fake.pr[side]["repo"]["private"] = False
+        connector = GitHub("demo/leftovers", gateway, send=send)
+        self.assertEqual(connector.target(1, public_only=True)["number"], 1)
+        self.assertEqual(connector.files(1), FIXTURE_FILES)
+        with self.assertRaisesRegex(AppError, "only supports PR details and changed files"):
+            connector.comments(1)
+        with self.assertRaisesRegex(AppError, "cannot publish comments"):
+            connector.post(1, "This must never be sent.")
+        self.assertEqual([(method, url) for method, url, _ in self.fake.calls], [
+            ("GET", gateway + "/repos/demo/leftovers/pulls/1"),
+            ("GET", gateway + "/repos/demo/leftovers/pulls/1/files?per_page=12"),
+        ])
+        origin = "https://slack.com"
+        with self.assertRaisesRegex(AppError, "must point to https://api.github.com"):
+            GitHub("demo/leftovers", gateway, send=send)
+        with self.assertRaises(AppError):
+            GitHub("demo/leftovers", gateway + "@redirect.invalid", send=send)
 
     def test_comment_scan_fails_closed(self):
         digest, plan = self.preview()

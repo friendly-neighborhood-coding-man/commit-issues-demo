@@ -7,6 +7,8 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 GATEWAY = "https://api.sprites.dev/v1/gateway/github"
+CUSTOM_GATEWAY = "https://api.sprites.dev/v1/gateway/custom_api"
+GATEWAY_DISCOVERY = "https://api.sprites.dev/v1/gateway/list"
 LABEL = "commit-issues-demo"
 MAX_FILES = 12
 COMMENT_PAGE_SIZE = 100
@@ -70,12 +72,24 @@ class GitHub:
 
     def __init__(self, repo, gateway=GATEWAY, send=request_json):
         self.repo = repo_name(repo)
-        if not re.fullmatch(re.escape(GATEWAY) + r"(?:/[A-Za-z0-9_-]{1,128})?/?", gateway):
-            raise AppError("Use the official GitHub Sprites Connector gateway URL.")
-        self.root = f"{gateway.rstrip('/')}/repos/{self.repo}"
         self.send = send
+        gateway = gateway.removesuffix("/")
+        self.read_only = bool(re.fullmatch(re.escape(CUSTOM_GATEWAY) + r"/[A-Za-z0-9_-]{1,128}", gateway))
+        if self.read_only:
+            discovery = self.send("GET", GATEWAY_DISCOVERY, headers={"Accept": "application/json"})
+            connections = discovery.get("connections", []) if isinstance(discovery, dict) else []
+            if not isinstance(connections, list) or not any(
+                isinstance(connection, dict) and connection.get("provider") == "custom_api"
+                and connection.get("gateway_base_url") == gateway
+                and connection.get("base_api_url") == "https://api.github.com"
+                for connection in connections
+            ):
+                raise AppError("The read-only Custom API Connector must point to https://api.github.com.")
+        elif not re.fullmatch(re.escape(GATEWAY) + r"(?:/[A-Za-z0-9_-]{1,128})?", gateway):
+            raise AppError("Use the official GitHub Sprites Connector gateway URL.")
+        self.root = f"{gateway}/repos/{self.repo}"
 
-    def target(self, number):
+    def target(self, number, *, public_only=False):
         if type(number) is not int or not 1 <= number <= 2_147_483_647:
             raise AppError("Specify a valid pull request number.")
         pr = self.send("GET", f"{self.root}/pulls/{number}", headers=self.headers)
@@ -84,6 +98,8 @@ class GitHub:
                 pr["number"] == number and pr["state"] == "open" and pr["draft"] is False
                 and pr["base"]["repo"]["full_name"].lower() == self.repo
                 and pr["head"]["repo"]["full_name"].lower() == self.repo
+                and (not public_only or all(pr[side]["repo"]["private"] is False
+                     and pr[side]["repo"].get("visibility", "public") == "public" for side in ("base", "head")))
                 and pr["user"]["type"] == "User"
                 and not pr["user"]["login"].lower().endswith("[bot]")
                 and any(label["name"] == LABEL for label in pr["labels"])
@@ -94,6 +110,8 @@ class GitHub:
         except (KeyError, AttributeError, TypeError):
             matches = False
         if not matches:
+            if public_only:
+                raise AppError(f"Slack requires an open, human-authored, same-repository public PR labeled {LABEL}.")
             raise AppError(f"Use an open, non-draft, human-authored, same-repository PR labeled {LABEL}.")
         return {"repo": self.repo, "number": number, "head": pr["head"]["sha"],
                 "base": pr["base"]["sha"], "changed_files": pr["changed_files"]}
@@ -106,6 +124,8 @@ class GitHub:
         return rows
 
     def comments(self, number):
+        if self.read_only:
+            raise AppError("The read-only GitHub Connector only supports PR details and changed files.")
         url = f"{self.root}/issues/{number}/comments?per_page={COMMENT_PAGE_SIZE}"
         rows = self.send("GET", url, headers=self.headers)
         if not isinstance(rows, list) or len(rows) >= COMMENT_PAGE_SIZE:
@@ -115,6 +135,8 @@ class GitHub:
         return rows
 
     def post(self, number, body):
+        if self.read_only:
+            raise AppError("The read-only GitHub Connector cannot publish comments.")
         result = self.send("POST", f"{self.root}/issues/{number}/comments", headers=self.headers,
                            body={"body": body}, expected=201)
         if not isinstance(result, dict) or type(result.get("id")) is not int or result["id"] < 1:
